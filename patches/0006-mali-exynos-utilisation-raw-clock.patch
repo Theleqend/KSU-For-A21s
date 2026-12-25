@@ -1,0 +1,15 @@
+diff --git a/drivers/gpu/arm/exynos/backend/gpexbe_utilization.c b/drivers/gpu/arm/exynos/backend/gpexbe_utilization.c
+index e20e39681..6d1f8f1d5 100644
+--- a/drivers/gpu/arm/exynos/backend/gpexbe_utilization.c
++++ b/drivers/gpu/arm/exynos/backend/gpexbe_utilization.c
+@@ -183,7 +183,8 @@ int gpexbe_utilization_calc_utilization(void)
+ 	int utilisation = 0;
+ 	struct kbase_device *kbdev = util_info.kbdev;
+ 
+-	ktime_t now = ktime_get();
++	/* must match mali_kbase_pm_metrics.c, which owns time_period_start */
++	ktime_t now = ktime_get_raw();
+ 	ktime_t diff;
+ 	u32 ns_time;
+ 
+
