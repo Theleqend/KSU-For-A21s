@@ -1,0 +1,296 @@
+name: Build A21s KernelSU-Next
+
+on:
+  push:
+    branches: [ "main" ]
+    tags: [ "v*" ]
+  pull_request:
+    branches: [ "main" ]
+  workflow_dispatch:
+    inputs:
+      stock_boot_url:
+        description: "Optional URL to stock boot.img (to repack boot-ksu.img & Odin boot-ksu.tar)"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build Kernel, AnyKernel3 & SUSFS Module
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Checkout Project Repository
+        uses: actions/checkout@v4
+
+      - name: Install Build Dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bc bison build-essential ccache curl flex git gnupg gperf \
+            libelf-dev libssl-dev lz4 libncurses5-dev pkg-config python3 python3-pip rsync \
+            unzip zip zlib1g-dev gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu
+
+      - name: Clone Clang Toolchain (clang-r416183b)
+        run: |
+          mkdir -p toolchain
+          git clone --depth=1 https://github.com/LineageOS/android_prebuilts_clang_kernel_linux-x86_clang-r416183b.git toolchain/clang-r416183b
+
+      - name: Clone Kernel Source & KernelSU-Next
+        run: |
+          git clone -b lineage-24.0 --depth=1 https://github.com/LineageOS/android_kernel_samsung_exynos850.git a21s-kernel
+          cd a21s-kernel
+          git clone -b legacy https://github.com/KernelSU-Next/KernelSU-Next.git KernelSU-Next
+          # Pinned: newer legacy commits no longer accept patch 0003
+          git -C KernelSU-Next checkout -q e5f5ec998de88b9fc43c62cff8f7ae12d3f4800a
+          ln -sf ../KernelSU-Next/kernel drivers/kernelsu
+
+      - name: Apply Kernel & KSU Patches
+        run: |
+          cd a21s-kernel
+          git apply ../patches/0001-build-host-openssl-3-compat.patch
+          git apply ../patches/0002-kernelsu-manual-hooks-and-backports.patch
+          git apply ../patches/0004-susfs-v1.5.5-kernel-4.19.patch
+          git apply ../patches/0005-mali-exynos-treat-minus-one-as-unlock.patch
+          git apply ../patches/0006-mali-exynos-utilisation-raw-clock.patch
+          cd KernelSU-Next
+          git apply ../../patches/0003-kernelsu-next-samsung-fixes.patch
+
+      - name: Patch selinux_hide.c & hooks.c (same-FD, DirtySepolicy & NETLINK_SELINUX)
+        run: |
+          python3 - << 'EOF'
+          import pathlib, re
+
+          # --- 1. selinux_hide.c ---
+          path = pathlib.Path("a21s-kernel/KernelSU-Next/kernel/feature/selinux_hide.c")
+          assert path.exists(), f"Missing {path}"
+          text = path.read_text()
+
+          # 1a. /sys/fs/selinux/context: consume transaction FD before returning -EINVAL
+          ctx_pattern = r'(pr_info_ratelimited\("selinux_hide: blocked context: %\.40s\\n", kbuf\);\s*)return\s+-EINVAL;'
+          ctx_replacement = (
+              r'\1{\n'
+              r'                char *__ksu_tx = simple_transaction_get(file, ubuf, size);\n'
+              r'                if (IS_ERR(__ksu_tx))\n'
+              r'                    return PTR_ERR(__ksu_tx);\n'
+              r'                return -EINVAL;\n'
+              r'            }'
+          )
+          text, count1 = re.subn(ctx_pattern, ctx_replacement, text, count=1)
+          assert count1 == 1, f"Expected 1 /context match in {path}, got {count1}"
+
+          # 1b. DirtySepolicy: hide kernel -> adb_data_file inside ksu_is_dirty_access_query()
+          dirty_pattern = r'(static\s+bool\s+ksu_is_dirty_access_query\s*\(\s*const\s+char\s*\*\s*(\w+)\s*,\s*const\s+char\s*\*\s*(\w+)\s*\)\s*\{)'
+          m = re.search(dirty_pattern, text)
+          if m:
+              scon_var, tcon_var = m.group(2), m.group(3)
+              inject = (
+                  f'\n    if ({scon_var} && {tcon_var} &&\n'
+                  f'        strstr({scon_var}, ":kernel:") && strstr({tcon_var}, ":adb_data_file:"))\n'
+                  f'        return true;\n'
+              )
+              text = text[:m.end()] + inject + text[m.end():]
+              count_dirty = 1
+          else:
+              print("=== Could not match ksu_is_dirty_access_query signature; printing matches ===")
+              for i, line in enumerate(text.splitlines(), 1):
+                  if "ksu_is_dirty_access_query" in line:
+                      print(f"{i:4d}: {line}")
+              raise AssertionError("ksu_is_dirty_access_query signature did not match")
+
+          path.write_text(text)
+          print(f"Patched selinux_hide.c successfully! (/context={count1}, dirty_query={count_dirty})")
+
+          # --- 2. security/selinux/hooks.c (NETLINK_SELINUX setxattr KSU label leak) ---
+          hooks_path = pathlib.Path("a21s-kernel/security/selinux/hooks.c")
+          assert hooks_path.exists(), f"Missing {hooks_path}"
+          hooks_text = hooks_path.read_text()
+
+          fn_start = hooks_text.find("static int selinux_inode_setxattr(")
+          assert fn_start != -1, "Could not find selinux_inode_setxattr in hooks.c"
+          fn_slice = hooks_text[fn_start:fn_start + 1500]
+          xattr_m = re.search(r'(if\s*\(\s*strcmp\s*\(\s*name\s*,\s*XATTR_NAME_SELINUX\s*\)\s*\)\s*\{[^}]*\})', fn_slice)
+          if not xattr_m:
+              xattr_m = re.search(r'(if\s*\(\s*strcmp\s*\(\s*name\s*,\s*XATTR_NAME_SELINUX\s*\)\s*\)\s*return\s+[^;]+;)', fn_slice)
+          if not xattr_m:
+              print("=== selinux_inode_setxattr head ===")
+              print(fn_slice[:1000])
+              raise AssertionError("Could not find XATTR_NAME_SELINUX check inside selinux_inode_setxattr")
+
+          setxattr_inject = (
+              '\n\t{\n'
+              '\t\tif (current_uid().val >= 10000 && value && size > 0) {\n'
+              '\t\t\tchar __ksu_ctx[128];\n'
+              '\t\t\tsize_t __ksu_len = size < sizeof(__ksu_ctx) - 1 ? size : sizeof(__ksu_ctx) - 1;\n'
+              '\t\t\tmemcpy(__ksu_ctx, value, __ksu_len);\n'
+              '\t\t\t__ksu_ctx[__ksu_len] = \'\\0\';\n'
+              '\t\t\tif (strstr(__ksu_ctx, ":ksu:") || strstr(__ksu_ctx, ":ksu_file:") ||\n'
+              '\t\t\t    strstr(__ksu_ctx, ":magisk:") || strstr(__ksu_ctx, ":magisk_file:"))\n'
+              '\t\t\t\treturn -EINVAL;\n'
+              '\t\t}\n'
+              '\t}\n'
+          )
+          insert_pos = fn_start + xattr_m.end()
+          hooks_text = hooks_text[:insert_pos] + setxattr_inject + hooks_text[insert_pos:]
+          hooks_path.write_text(hooks_text)
+          print(f"Patched selinux_inode_setxattr in {hooks_path} successfully!")
+          print("Matched anchor:", xattr_m.group(1).strip())
+          EOF
+
+      - name: Fix ITMON Hardlockup (itmon_notifier_chain_register)
+        run: |
+          python3 - << 'EOF'
+          import pathlib, re
+          path = pathlib.Path("a21s-kernel/drivers/soc/samsung/exynos-itmon.c")
+          if not path.exists():
+              matches = list(pathlib.Path("a21s-kernel").rglob("*itmon*.c"))
+              print("itmon files found:", matches)
+              path = matches[0]
+          text = path.read_text()
+          new_text, count = re.subn(
+              r'(void|int)\s+itmon_notifier_chain_register\s*\([^)]*\)\s*\{',
+              lambda m: m.group(0) + ("\n\treturn;" if m.group(1) == "void" else "\n\treturn 0;"),
+              text,
+              count=1,
+          )
+          assert count == 1, f"Could not patch itmon_notifier_chain_register in {path}"
+          path.write_text(new_text)
+          print(f"Patched {path} successfully!")
+          EOF
+
+      - name: Strip -dirty from kernel uname -r
+        run: |
+          python3 - << 'EOF'
+          import pathlib
+          p = pathlib.Path("a21s-kernel/scripts/setlocalversion")
+          assert p.exists(), f"Missing {p}"
+          txt = p.read_text()
+          new_txt = txt.replace("-dirty", "")
+          assert new_txt != txt, "No -dirty found in scripts/setlocalversion"
+          p.write_text(new_txt)
+          print("Stripped -dirty from scripts/setlocalversion")
+          EOF
+
+      - name: Configure Kernel
+        run: |
+          export PATH="$(pwd)/toolchain/clang-r416183b/bin:${PATH}"
+          echo "=== Samsung DMA-heap Kconfig ==="
+          cat a21s-kernel/drivers/dma-buf/heaps/samsung/Kconfig || true
+          echo "=== Samsung DMA-heap Makefile ==="
+          cat a21s-kernel/drivers/dma-buf/heaps/samsung/Makefile || true
+          echo "=== Top-level DMA-heap Makefile ==="
+          cat a21s-kernel/drivers/dma-buf/heaps/Makefile || true
+
+          cp configs/a21s_ksu_defconfig a21s-kernel/.config
+          # Pull all CMA, reserved-mem, DMA-heap, and content-path/secure-mem configs from LineageOS defconfigs
+          # (Exclude CONFIG_ION* so mediaswcodec uses /dev/dma_heap/system like stock LineageOS 24)
+          for f in a21s-kernel/arch/arm64/configs/*a21s* a21s-kernel/arch/arm64/configs/*exynos3830* a21s-kernel/arch/arm64/configs/*exynos850*; do
+            [ -f "$f" ] && grep -E "^(CONFIG_CMA|CONFIG_DMA_CMA|CONFIG_OF_RESERVED_MEM|CONFIG_DMABUF_HEAPS|CONFIG_MEMORY_ISOLATION|CONFIG_CMA_AREAS|CONFIG_EXYNOS_CONTENT_PATH_PROTECTION|CONFIG_EXYNOS_DMA_BUF)" "$f" >> a21s-kernel/.config || true
+          done
+          # Strip any legacy ION options and colliding generic DMA-heaps
+          sed -i '/^CONFIG_ION/d;/^CONFIG_DMABUF_HEAPS_SYSTEM=/d;/^CONFIG_DMABUF_HEAPS_CMA=/d' a21s-kernel/.config
+          cat << 'EOF' >> a21s-kernel/.config
+          CONFIG_CMA=y
+          CONFIG_DMA_CMA=y
+          CONFIG_OF_RESERVED_MEM=y
+          CONFIG_DMABUF_HEAPS=y
+          CONFIG_DMABUF_HEAPS_DEFERRED_FREE=y
+          CONFIG_DMABUF_HEAPS_PAGE_POOL=y
+          # CONFIG_DMABUF_HEAPS_SYSTEM is not set
+          # CONFIG_DMABUF_HEAPS_CMA is not set
+          CONFIG_DMABUF_SAMSUNG_HEAPS=y
+          CONFIG_DMABUF_SAMSUNG_CHUNK=y
+          CONFIG_DMABUF_SAMSUNG_CMA=y
+          CONFIG_DMABUF_SAMSUNG_CARVEOUT=y
+          # CONFIG_DMABUF_HEAPS_SAMSUNG_HPA is not set
+          CONFIG_DMABUF_HEAPS_SAMSUNG_SYSTEM=y
+          # CONFIG_ION is not set
+          # CONFIG_KSU_SUSFS_ENABLE_LOG is not set
+          EOF
+          make -C a21s-kernel ARCH=arm64 LLVM=1 LLVM_IAS=1 olddefconfig
+          echo "=== Final memory / heap config ==="
+          grep -E "CONFIG_CMA|CONFIG_DMA_CMA|CONFIG_OF_RESERVED_MEM|DMABUF_HEAP|CONFIG_ION|EXYNOS_CONTENT_PATH" a21s-kernel/.config || true
+          echo "=== Final KSU / SUSFS config ==="
+          grep -E "CONFIG_KSU|SUSFS" a21s-kernel/.config || true
+
+      - name: Build Kernel Image
+        run: |
+          export PATH="$(pwd)/toolchain/clang-r416183b/bin:${PATH}"
+          export ARCH=arm64
+          export LLVM=1
+          export LLVM_IAS=1
+          export CROSS_COMPILE=aarch64-linux-gnu-
+          export KBUILD_BUILD_USER=build
+          export KBUILD_BUILD_HOST=android-build
+          cd a21s-kernel
+          make -j"$(nproc)" Image
+
+      - name: Package AnyKernel3 Zip
+        run: |
+          mkdir -p out build
+          git clone --depth=1 https://github.com/osm0sis/AnyKernel3.git build/anykernel3
+          KERNEL_IMAGE="$(pwd)/a21s-kernel/arch/arm64/boot/Image" bash scripts/package_anykernel3.sh
+          unzip -t out/KernelSU-Next-A21s-universal850-AnyKernel3.zip
+
+      - name: Build SUSFS v1.5.5 Companion Module (NDK)
+        run: |
+          NDK_DIR="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-}}"
+          if [ -z "${NDK_DIR}" ] || [ ! -x "${NDK_DIR}/ndk-build" ]; then
+            NDK_DIR=$(ls -d /usr/local/lib/android/sdk/ndk/* 2>/dev/null | sort -V | tail -n 1 || true)
+          fi
+          if [ -z "${NDK_DIR}" ] || [ ! -x "${NDK_DIR}/ndk-build" ]; then
+            echo "[+] Downloading Android NDK r27c for ksu_susfs compilation..."
+            curl -sL "https://dl.google.com/android/repository/android-ndk-r27c-linux.zip" -o /tmp/ndk.zip
+            unzip -q /tmp/ndk.zip -d /tmp/ndk
+            NDK_DIR=$(ls -d /tmp/ndk/android-ndk-* | head -n 1)
+          fi
+          export PATH="${NDK_DIR}:${PATH}"
+          echo "[+] Using ndk-build: $(command -v ndk-build)"
+          git clone --depth=1 -b kernel-4.19 https://gitlab.com/simonpunk/susfs4ksu.git /tmp/susfs4ksu-4.19
+          cd /tmp/susfs4ksu-4.19
+          ./build_ksu_susfs_tool.sh
+          mkdir -p "${GITHUB_WORKSPACE}/out"
+          (cd ksu_module_susfs && zip -r9 "${GITHUB_WORKSPACE}/out/susfs4ksu-v1.5.5.zip" .)
+          unzip -t "${GITHUB_WORKSPACE}/out/susfs4ksu-v1.5.5.zip"
+
+      - name: Repack Boot Image & Odin Tar (If stock boot provided)
+        if: "${{ github.event.inputs.stock_boot_url != '' }}"
+        run: |
+          curl -sL "${{ github.event.inputs.stock_boot_url }}" -o boot.img
+          curl -sL "https://github.com/magiskboot-x86_64/magiskboot/releases/latest/download/magiskboot" -o magiskboot
+          chmod +x magiskboot
+          mkdir -p repack out
+          cd repack
+          ../magiskboot unpack ../boot.img
+          cp ../a21s-kernel/arch/arm64/boot/Image ./kernel
+          ../magiskboot repack ../boot.img ../out/boot-ksu.img
+          cd ../out
+          cp -f boot-ksu.img boot.img
+          tar -cvf boot-ksu.tar boot.img
+          rm -f boot.img
+
+      - name: Upload Kernel Image Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: a21s-ksu-kernel-Image
+          path: a21s-kernel/arch/arm64/boot/Image
+
+      - name: Upload Flashable Artifacts (AnyKernel3 / SUSFS Module / Boot Images)
+        uses: actions/upload-artifact@v4
+        with:
+          name: a21s-ksu-release-artifacts
+          path: |
+            out/*.zip
+            out/*.img
+            out/*.tar
+
+      - name: Attach Artifacts to GitHub Release (Tag Push)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          name: ${{ github.ref_name }}
+          files: |
+            out/*.zip
+            out/*.img
+            out/*.tar
