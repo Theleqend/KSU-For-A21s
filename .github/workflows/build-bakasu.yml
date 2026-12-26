@@ -1,10 +1,7 @@
-name: Build A21s BakaSU + SUSFS v2.4.0
+name: Build BakaSU Kernel & AnyKernel3
 
 on:
   workflow_dispatch:
-
-permissions:
-  contents: write
 
 jobs:
   build:
@@ -60,7 +57,7 @@ jobs:
 
           bash ../susfs-src/Patches/susfs_inline_hook_patches.sh
 
-      - name: Port fs/namespace.c Hunk #6 (vfs_create_mount)
+      - name: Port fs/namespace.c Hunk
         run: |
           python3 - << 'EOF'
           import pathlib, re
@@ -140,7 +137,7 @@ jobs:
                       print(f"{i:4d}: {line}")
               raise AssertionError("Keymaster rule anchor not found in BakaSU/kernel/selinux/rules.c")
           EOF
-          
+
       - name: Fix proc_namespace show_options2 & BakaSU static symbol exports
         run: |
           python3 - << 'EOF'
@@ -204,10 +201,20 @@ jobs:
           assert c5 >= 1 and c6 >= 1, f"Expected matches in {sv}, got dump={c5}, compute={c6}"
           sv.write_text(svt)
           print(f"Exported services.c functions (security_dump_masked_av={c5}, context_struct_compute_av={c6})!")
+
+          # 5. Export write_op in security/selinux/selinuxfs.c
+          st = sf.read_text()
+          st, c7 = re.subn(
+              r'\bstatic\s+(ssize_t\s*\(\s*\*\s*(?:const\s+)?write_op\s*\[\s*\])',
+              r'\1',
+              st,
+              count=1,
+          )
+          assert c7 == 1, f"Could not make write_op non-static in {sf}"
+          sf.write_text(st)
+          print("Made write_op non-static in selinuxfs.c!")
           EOF
 
-
-          
       - name: Patch hooks.c (NETLINK_SELINUX setxattr KSU label leak)
         run: |
           python3 - << 'EOF'
@@ -329,15 +336,20 @@ jobs:
 
       - name: Package AnyKernel3 Zip
         run: |
-          mkdir -p out build
-          git clone --depth=1 https://github.com/osm0sis/AnyKernel3.git build/anykernel3
-          KERNEL_IMAGE="$(pwd)/a21s-kernel/arch/arm64/boot/Image" bash scripts/package_anykernel3.sh
-          unzip -t out/*.zip
+          mkdir -p out
+          cp a21s-kernel/arch/arm64/boot/Image out/Image
+          git clone --depth=1 https://github.com/osm0sis/AnyKernel3.git AnyKernel3
+          cp out/Image AnyKernel3/Image
+          sed -i 's/do.devicecheck=1/do.devicecheck=0/' AnyKernel3/anykernel.sh
+          sed -i 's/block=\/dev\/block\/platform\/omap\/omap_hsmmc.0\/by-name\/boot;/block=auto;/' AnyKernel3/anykernel.sh
+          sed -i 's/is_slot_device=0;/is_slot_device=auto;/' AnyKernel3/anykernel.sh
+          cd AnyKernel3
+          zip -r9 ../out/a21s-bakasu-anykernel3.zip . -x ".git*" "README.md" "*placeholder"
 
-      - name: Upload BakaSU Artifacts
+      - name: Upload Artifacts
         uses: actions/upload-artifact@v4
         with:
           name: a21s-bakasu-release-artifacts
           path: |
-            out/*.zip
-            a21s-kernel/arch/arm64/boot/Image
+            out/Image
+            out/a21s-bakasu-anykernel3.zip
