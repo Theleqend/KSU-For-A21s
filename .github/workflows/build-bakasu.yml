@@ -60,30 +60,31 @@ jobs:
 
           bash ../susfs-src/Patches/susfs_inline_hook_patches.sh
 
-      - name: Port fs/namespace.c Hunk #6 (vfs_kern_mount)
+      - name: Port fs/namespace.c Hunk #6 (vfs_create_mount)
         run: |
           python3 - << 'EOF'
           import pathlib, re
           p = pathlib.Path("a21s-kernel/fs/namespace.c")
           text = p.read_text()
 
-          # Find vfs_kern_mount or Samsung's __vfs_kern_mount
-          m = re.search(r'(struct\s+vfsmount\s*\*\s*(?:__)?vfs_kern_mount\s*\([^)]*\)\s*\{)', text)
-          assert m, "Could not find vfs_kern_mount in fs/namespace.c"
+          # Samsung backported fs_context mount API: patch alloc_vfsmnt() inside vfs_create_mount()
+          m = re.search(r'(struct\s+vfsmount\s*\*\s*vfs_create_mount\s*\([^)]*\)\s*\{)', text)
+          assert m, "Could not find vfs_create_mount in fs/namespace.c"
           fn_start = m.start()
-          fn_slice = text[fn_start:fn_start + 1200]
+          fn_slice = text[fn_start:fn_start + 1500]
 
-          alloc_m = re.search(r'(\n\t)(mnt\s*=\s*alloc_vfsmnt\s*\(\s*name\s*\);\s*\n)', fn_slice)
+          alloc_m = re.search(r'(\n\t)(mnt\s*=\s*alloc_vfsmnt\s*\(([^;]+)\);\s*\n)', fn_slice)
           if not alloc_m:
-              print("=== vfs_kern_mount snippet ===")
+              print("=== vfs_create_mount snippet ===")
               print(fn_slice)
-              raise AssertionError("Could not find mnt = alloc_vfsmnt(name); inside vfs_kern_mount")
+              raise AssertionError("Could not find mnt = alloc_vfsmnt(...); inside vfs_create_mount")
 
+          arg = alloc_m.group(3).strip()
           inject = (
               '\n#ifdef CONFIG_KSU_SUSFS_SUS_MOUNT\n'
               '\tif (static_branch_unlikely(&susfs_is_sdcard_android_data_not_decrypted)) {\n'
               '\t\tif (susfs_is_current_ksu_domain()) {\n'
-              '\t\t\tmnt = susfs_alloc_non_unshare_ksu_vfsmnt(name ?: "none");\n'
+              f'\t\t\tmnt = susfs_alloc_non_unshare_ksu_vfsmnt({arg});\n'
               '\t\t\tgoto bypass_orig_flow;\n'
               '\t\t}\n'
               '\t}\n'
@@ -97,7 +98,7 @@ jobs:
           pos = fn_start + alloc_m.start()
           new_text = text[:pos] + inject + alloc_m.group(1) + alloc_m.group(2) + after + text[fn_start + alloc_m.end():]
           p.write_text(new_text)
-          print("Ported fs/namespace.c vfs_kern_mount hunk successfully!")
+          print(f"Ported fs/namespace.c vfs_create_mount hunk successfully! (arg={arg})")
           EOF
 
       - name: Port Keymaster SELinux Rules to BakaSU (Play Integrity fix)
