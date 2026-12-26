@@ -1,11 +1,6 @@
 name: Build A21s KernelSU-Next
 
 on:
-  push:
-    branches: [ "main" ]
-    tags: [ "v*" ]
-  pull_request:
-    branches: [ "main" ]
   workflow_dispatch:
     inputs:
       stock_boot_url:
