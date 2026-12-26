@@ -8,7 +8,7 @@ permissions:
 
 jobs:
   build:
-    name: Build BakaSU Kernel & Audit SUSFS 2.4.0
+    name: Build BakaSU Kernel & AnyKernel3
     runs-on: ubuntu-24.04
 
     steps:
@@ -36,6 +36,10 @@ jobs:
           git -C a21s-kernel/BakaSU checkout -q 591cb52819a0c2fb5f4e3d1cf239eba5a201a842
           ln -sf ../BakaSU/kernel a21s-kernel/drivers/kernelsu
 
+          # Wire BakaSU into Kbuild & Kconfig (replaces the Kbuild/Kconfig hunks from 0002)
+          grep -q "kernelsu" a21s-kernel/drivers/Makefile || echo 'obj-$(CONFIG_KSU) += kernelsu/' >> a21s-kernel/drivers/Makefile
+          grep -q "drivers/kernelsu/Kconfig" a21s-kernel/drivers/Kconfig || sed -i '/^endmenu$/i source "drivers/kernelsu/Kconfig"' a21s-kernel/drivers/Kconfig
+
           git clone https://github.com/JackA1ltman/NonGKI_Kernel_Build_2nd.git susfs-src
           git -C susfs-src checkout -q fc762760776a3e08e8a417d683acb0cbc9ce862f
 
@@ -46,19 +50,95 @@ jobs:
           git apply ../patches/0005-mali-exynos-treat-minus-one-as-unlock.patch
           git apply ../patches/0006-mali-exynos-utilisation-raw-clock.patch
 
-      - name: Apply SUSFS v2.4.0 Patch & Inline Hooks (Audit Mode)
+      - name: Apply SUSFS v2.4.0 Patch & Inline Hooks
         run: |
           cd a21s-kernel
           patch -p1 --fuzz=3 < ../susfs-src/Patches/Patch/susfs_patch_to_4.19.patch || true
-          echo "=== Rejects from susfs_patch_to_4.19.patch ==="
+          echo "=== Any remaining rejects ==="
           find . -name "*.rej" -exec sh -c 'echo "--- $1 ---"; cat "$1"' _ {} \;
+          rm -f fs/namespace.c.rej
 
-          bash ../susfs-src/Patches/susfs_inline_hook_patches.sh || true
+          bash ../susfs-src/Patches/susfs_inline_hook_patches.sh
 
-          echo "=== Audit: BakaSU Kconfig SUSFS / hide options ==="
-          grep -n -E "^config KSU" BakaSU/kernel/Kconfig || true
-          echo "=== Audit: Keymaster rules in patches/0003 ==="
-          grep -n -C 3 -i "keymaster" ../patches/0003-kernelsu-next-samsung-fixes.patch || true
+      - name: Port fs/namespace.c Hunk #6 (vfs_kern_mount)
+        run: |
+          python3 - << 'EOF'
+          import pathlib, re
+          p = pathlib.Path("a21s-kernel/fs/namespace.c")
+          text = p.read_text()
+
+          # Find vfs_kern_mount or Samsung's __vfs_kern_mount
+          m = re.search(r'(struct\s+vfsmount\s*\*\s*(?:__)?vfs_kern_mount\s*\([^)]*\)\s*\{)', text)
+          assert m, "Could not find vfs_kern_mount in fs/namespace.c"
+          fn_start = m.start()
+          fn_slice = text[fn_start:fn_start + 1200]
+
+          alloc_m = re.search(r'(\n\t)(mnt\s*=\s*alloc_vfsmnt\s*\(\s*name\s*\);\s*\n)', fn_slice)
+          if not alloc_m:
+              print("=== vfs_kern_mount snippet ===")
+              print(fn_slice)
+              raise AssertionError("Could not find mnt = alloc_vfsmnt(name); inside vfs_kern_mount")
+
+          inject = (
+              '\n#ifdef CONFIG_KSU_SUSFS_SUS_MOUNT\n'
+              '\tif (static_branch_unlikely(&susfs_is_sdcard_android_data_not_decrypted)) {\n'
+              '\t\tif (susfs_is_current_ksu_domain()) {\n'
+              '\t\t\tmnt = susfs_alloc_non_unshare_ksu_vfsmnt(name ?: "none");\n'
+              '\t\t\tgoto bypass_orig_flow;\n'
+              '\t\t}\n'
+              '\t}\n'
+              '#endif // #ifdef CONFIG_KSU_SUSFS_SUS_MOUNT\n'
+          )
+          after = (
+              '#ifdef CONFIG_KSU_SUSFS_SUS_MOUNT\n'
+              'bypass_orig_flow:\n'
+              '#endif // #ifdef CONFIG_KSU_SUSFS_SUS_MOUNT\n'
+          )
+          pos = fn_start + alloc_m.start()
+          new_text = text[:pos] + inject + alloc_m.group(1) + alloc_m.group(2) + after + text[fn_start + alloc_m.end():]
+          p.write_text(new_text)
+          print("Ported fs/namespace.c vfs_kern_mount hunk successfully!")
+          EOF
+
+      - name: Port Keymaster SELinux Rules to BakaSU (Play Integrity fix)
+        run: |
+          python3 - << 'EOF'
+          import pathlib, re
+          p = pathlib.Path("a21s-kernel/BakaSU/kernel/selinux/rules.c")
+          assert p.exists(), f"Missing {p}"
+          text = p.read_text()
+
+          rules = (
+              '\n    // Samsung Exynos 850 (a21s) Keymaster DAK access on AOSP/LineageOS ROMs.\n'
+              '    // Prevents ret -932 on /mnt/vendor/efs/DAK/GAK_RSA.private during Play Integrity attestation.\n'
+              '    ksu_allow(db, "hal_keymaster_default", "prov_efs_file", "dir", "search");\n'
+              '    ksu_allow(db, "hal_keymaster_default", "prov_efs_file", "dir", "read");\n'
+              '    ksu_allow(db, "hal_keymaster_default", "prov_efs_file", "dir", "open");\n'
+              '    ksu_allow(db, "hal_keymaster_default", "prov_efs_file", "dir", "getattr");\n'
+              '    ksu_allow(db, "hal_keymaster_default", "prov_efs_file", "file", "read");\n'
+              '    ksu_allow(db, "hal_keymaster_default", "prov_efs_file", "file", "open");\n'
+              '    ksu_allow(db, "hal_keymaster_default", "prov_efs_file", "file", "getattr");\n'
+              '    ksu_allow(db, "hal_keymaster_default", "efs_file", "dir", "search");\n'
+              '    ksu_allow(db, "hal_keymaster_default", "efs_file", "dir", "read");\n'
+              '    ksu_allow(db, "hal_keymaster_default", "efs_file", "dir", "open");\n'
+              '    ksu_allow(db, "hal_keymaster_default", "efs_file", "dir", "getattr");\n'
+              '    ksu_allow(db, "hal_keymaster_default", "efs_file", "file", "read");\n'
+              '    ksu_allow(db, "hal_keymaster_default", "efs_file", "file", "open");\n'
+              '    ksu_allow(db, "hal_keymaster_default", "efs_file", "file", "getattr");\n'
+          )
+
+          m = re.search(r'(ksu_allow\s*\(\s*db\s*,\s*"system_server"\s*,\s*KERNEL_SU_DOMAIN\s*,\s*"process"\s*,\s*"sigkill"\s*\);)', text)
+          if m:
+              text = text[:m.end()] + rules + text[m.end():]
+              p.write_text(text)
+              print("Ported Keymaster SELinux rules into BakaSU rules.c!")
+          else:
+              print("=== Could not match anchor in rules.c; printing tail of apply rules ===")
+              for i, line in enumerate(text.splitlines(), 1):
+                  if "system_server" in line or "return 0;" in line:
+                      print(f"{i:4d}: {line}")
+              raise AssertionError("Keymaster rule anchor not found in BakaSU/kernel/selinux/rules.c")
+          EOF
 
       - name: Patch hooks.c (NETLINK_SELINUX setxattr KSU label leak)
         run: |
@@ -131,7 +211,7 @@ jobs:
           for f in a21s-kernel/arch/arm64/configs/*a21s* a21s-kernel/arch/arm64/configs/*exynos3830* a21s-kernel/arch/arm64/configs/*exynos850*; do
             [ -f "$f" ] && grep -E "^(CONFIG_CMA|CONFIG_DMA_CMA|CONFIG_OF_RESERVED_MEM|CONFIG_DMABUF_HEAPS|CONFIG_MEMORY_ISOLATION|CONFIG_CMA_AREAS|CONFIG_EXYNOS_CONTENT_PATH_PROTECTION|CONFIG_EXYNOS_DMA_BUF)" "$f" >> a21s-kernel/.config || true
           done
-          sed -i '/^CONFIG_ION/d;/^CONFIG_DMABUF_HEAPS_SYSTEM=/d;/^CONFIG_DMABUF_HEAPS_CMA=/d;/^CONFIG_KSU_SUSFS/d' a21s-kernel/.config
+          sed -i '/^CONFIG_ION/d;/^CONFIG_DMABUF_HEAPS_SYSTEM=/d;/^CONFIG_DMABUF_HEAPS_CMA=/d;/^CONFIG_KSU/d' a21s-kernel/.config
           cat << 'EOF' >> a21s-kernel/.config
           CONFIG_CMA=y
           CONFIG_DMA_CMA=y
@@ -154,17 +234,20 @@ jobs:
           CONFIG_KSU_SUSFS_SUS_MOUNT=y
           CONFIG_KSU_SUSFS_SUS_KSTAT=y
           CONFIG_KSU_SUSFS_SPOOF_UNAME=y
-          CONFIG_KSU_SUSFS_ENABLE_LOG=n
+          # CONFIG_KSU_SUSFS_ENABLE_LOG is not set
           CONFIG_KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS=y
           CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG=y
           CONFIG_KSU_SUSFS_OPEN_REDIRECT=y
           CONFIG_KSU_SUSFS_SUS_MAP=y
+          CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER=y
           EOF
           make -C a21s-kernel ARCH=arm64 LLVM=1 LLVM_IAS=1 olddefconfig
           echo "=== Final KSU / SUSFS config ==="
           grep -E "CONFIG_KSU|SUSFS" a21s-kernel/.config || true
+          grep -q "^CONFIG_KSU=y" a21s-kernel/.config
+          grep -q "^CONFIG_KSU_SUSFS=y" a21s-kernel/.config
 
-      - name: Build Kernel Image (Diagnostic)
+      - name: Build Kernel Image
         run: |
           export PATH="$(pwd)/toolchain/clang-r416183b/bin:${PATH}"
           export ARCH=arm64
@@ -175,3 +258,18 @@ jobs:
           export KBUILD_BUILD_HOST=android-build
           cd a21s-kernel
           make -j"$(nproc)" Image
+
+      - name: Package AnyKernel3 Zip
+        run: |
+          mkdir -p out build
+          git clone --depth=1 https://github.com/osm0sis/AnyKernel3.git build/anykernel3
+          KERNEL_IMAGE="$(pwd)/a21s-kernel/arch/arm64/boot/Image" bash scripts/package_anykernel3.sh
+          unzip -t out/*.zip
+
+      - name: Upload BakaSU Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: a21s-bakasu-release-artifacts
+          path: |
+            out/*.zip
+            a21s-kernel/arch/arm64/boot/Image
