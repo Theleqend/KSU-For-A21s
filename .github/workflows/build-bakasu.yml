@@ -141,7 +141,7 @@ jobs:
               raise AssertionError("Keymaster rule anchor not found in BakaSU/kernel/selinux/rules.c")
           EOF
           
-      - name: Fix proc_namespace show_options2 & export sel_handle_status_ops
+      - name: Fix proc_namespace show_options2 & BakaSU static symbol exports
         run: |
           python3 - << 'EOF'
           import pathlib, re
@@ -163,7 +163,7 @@ jobs:
           pn.write_text(t)
           print(f"Fixed fs/proc_namespace.c (unbraced={c1}, braced={c2})")
 
-          # 2. Export sel_handle_status_ops for BakaSU static_export_check.mk
+          # 2. Export sel_handle_status_ops in security/selinux/selinuxfs.c
           sf = pathlib.Path("a21s-kernel/security/selinux/selinuxfs.c")
           st = sf.read_text()
           st, c3 = re.subn(
@@ -175,7 +175,22 @@ jobs:
           assert c3 == 1, f"Could not patch sel_handle_status_ops in {sf}"
           sf.write_text(st)
           print("Made sel_handle_status_ops non-static in selinuxfs.c!")
+
+          # 3. Export inode_doinit_with_dentry (decl + def) in security/selinux/hooks.c
+          hk = pathlib.Path("a21s-kernel/security/selinux/hooks.c")
+          ht = hk.read_text()
+          ht, c4 = re.subn(
+              r'\bstatic\s+int\s+inode_doinit_with_dentry\s*\(',
+              'int inode_doinit_with_dentry(',
+              ht,
+          )
+          assert c4 >= 2, f"Expected >=2 matches for inode_doinit_with_dentry in {hk}, got {c4}"
+          hk.write_text(ht)
+          print(f"Made inode_doinit_with_dentry non-static in hooks.c ({c4} occurrences)!")
           EOF
+          echo "=== BakaSU static_export_check.mk ==="
+          cat a21s-kernel/BakaSU/kernel/tools/static_export_check.mk || true
+
           
       - name: Patch hooks.c (NETLINK_SELINUX setxattr KSU label leak)
         run: |
