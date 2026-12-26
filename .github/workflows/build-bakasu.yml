@@ -1,0 +1,179 @@
+name: Build A21s BakaSU + SUSFS v2.4.0
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build BakaSU Kernel & Audit SUSFS 2.4.0
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Checkout Project Repository
+        uses: actions/checkout@v4
+
+      - name: Install Build Dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bc bison build-essential ccache curl flex git gnupg gperf \
+            libelf-dev libssl-dev lz4 libncurses5-dev pkg-config python3 python3-pip rsync \
+            unzip zip zlib1g-dev gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu
+
+      - name: Clone Clang Toolchain (clang-r416183b)
+        run: |
+          mkdir -p toolchain
+          git clone --depth=1 https://github.com/LineageOS/android_prebuilts_clang_kernel_linux-x86_clang-r416183b.git toolchain/clang-r416183b
+
+      - name: Clone Kernel, BakaSU & SUSFS v2.4.0 (4.19)
+        run: |
+          git clone -b lineage-24.0 https://github.com/LineageOS/android_kernel_samsung_exynos850.git a21s-kernel
+          git -C a21s-kernel checkout -q e07908db0c4bed049c7996f06cdbba507fc0fa3f
+
+          git clone https://github.com/Baka-SU/BakaSU.git a21s-kernel/BakaSU
+          git -C a21s-kernel/BakaSU checkout -q 591cb52819a0c2fb5f4e3d1cf239eba5a201a842
+          ln -sf ../BakaSU/kernel a21s-kernel/drivers/kernelsu
+
+          git clone https://github.com/JackA1ltman/NonGKI_Kernel_Build_2nd.git susfs-src
+          git -C susfs-src checkout -q fc762760776a3e08e8a417d683acb0cbc9ce862f
+
+      - name: Apply Repo Patches (0001, 0005, 0006)
+        run: |
+          cd a21s-kernel
+          git apply ../patches/0001-build-host-openssl-3-compat.patch
+          git apply ../patches/0005-mali-exynos-treat-minus-one-as-unlock.patch
+          git apply ../patches/0006-mali-exynos-utilisation-raw-clock.patch
+
+      - name: Apply SUSFS v2.4.0 Patch & Inline Hooks (Audit Mode)
+        run: |
+          cd a21s-kernel
+          patch -p1 --fuzz=3 --reject-file=- < ../susfs-src/Patches/Patch/susfs_patch_to_4.19.patch || true
+          echo "=== Rejects from susfs_patch_to_4.19.patch ==="
+          find . -name "*.rej" -exec head -n 120 {} + || true
+
+          bash ../susfs-src/Patches/susfs_inline_hook_patches.sh || true
+
+          echo "=== Audit: fs/exec.c post_execveat hook ==="
+          grep -n -C 5 "ksu_handle_post_execveat\|ksu_handle_execveat" fs/exec.c || true
+          echo "=== Audit: fs/namespace.c git diff ==="
+          git diff fs/namespace.c || true
+          echo "=== Audit: fs/namei.c git diff ==="
+          git diff fs/namei.c || true
+          echo "=== Audit: BakaSU Kconfig SUSFS / hide options ==="
+          grep -n -E "^config KSU" BakaSU/kernel/Kconfig || true
+          echo "=== Audit: Keymaster rules in patches/0003 ==="
+          grep -n -C 3 -i "keymaster" ../patches/0003-kernelsu-next-samsung-fixes.patch || true
+
+      - name: Patch hooks.c (NETLINK_SELINUX setxattr KSU label leak)
+        run: |
+          python3 - << 'EOF'
+          import pathlib, re
+          hooks_path = pathlib.Path("a21s-kernel/security/selinux/hooks.c")
+          hooks_text = hooks_path.read_text()
+          fn_start = hooks_text.find("static int selinux_inode_setxattr(")
+          assert fn_start != -1, "Could not find selinux_inode_setxattr"
+          fn_slice = hooks_text[fn_start:fn_start + 1500]
+          xattr_m = re.search(r'(if\s*\(\s*strcmp\s*\(\s*name\s*,\s*XATTR_NAME_SELINUX\s*\)\s*\)\s*\{[^}]*\})', fn_slice)
+          if not xattr_m:
+              xattr_m = re.search(r'(if\s*\(\s*strcmp\s*\(\s*name\s*,\s*XATTR_NAME_SELINUX\s*\)\s*\)\s*return\s+[^;]+;)', fn_slice)
+          assert xattr_m, "Could not find XATTR_NAME_SELINUX check"
+          inject = (
+              '\n\t{\n'
+              '\t\tif (current_uid().val >= 10000 && value && size > 0) {\n'
+              '\t\t\tchar __ksu_ctx[128];\n'
+              '\t\t\tsize_t __ksu_len = size < sizeof(__ksu_ctx) - 1 ? size : sizeof(__ksu_ctx) - 1;\n'
+              '\t\t\tmemcpy(__ksu_ctx, value, __ksu_len);\n'
+              '\t\t\t__ksu_ctx[__ksu_len] = \'\\0\';\n'
+              '\t\t\tif (strstr(__ksu_ctx, ":ksu:") || strstr(__ksu_ctx, ":ksu_file:") ||\n'
+              '\t\t\t    strstr(__ksu_ctx, ":magisk:") || strstr(__ksu_ctx, ":magisk_file:"))\n'
+              '\t\t\t\treturn -EINVAL;\n'
+              '\t\t}\n'
+              '\t}\n'
+          )
+          pos = fn_start + xattr_m.end()
+          hooks_path.write_text(hooks_text[:pos] + inject + hooks_text[pos:])
+          print("Patched selinux_inode_setxattr successfully!")
+          EOF
+
+      - name: Fix ITMON Hardlockup (itmon_notifier_chain_register)
+        run: |
+          python3 - << 'EOF'
+          import pathlib, re
+          path = pathlib.Path("a21s-kernel/drivers/soc/samsung/exynos-itmon.c")
+          text = path.read_text()
+          new_text, count = re.subn(
+              r'(void|int)\s+itmon_notifier_chain_register\s*\([^)]*\)\s*\{',
+              lambda m: m.group(0) + ("\n\treturn;" if m.group(1) == "void" else "\n\treturn 0;"),
+              text,
+              count=1,
+          )
+          assert count == 1, f"Could not patch itmon_notifier_chain_register in {path}"
+          path.write_text(new_text)
+          print("Patched itmon_notifier_chain_register successfully!")
+          EOF
+
+      - name: Strip -dirty from kernel uname -r
+        run: |
+          python3 - << 'EOF'
+          import pathlib
+          p = pathlib.Path("a21s-kernel/scripts/setlocalversion")
+          txt = p.read_text()
+          new_txt = txt.replace("-dirty", "")
+          assert new_txt != txt, "No -dirty found"
+          p.write_text(new_txt)
+          print("Stripped -dirty from scripts/setlocalversion")
+          EOF
+
+      - name: Configure Kernel (BakaSU + SUSFS v2.4.0 + Samsung DMA-heaps)
+        run: |
+          export PATH="$(pwd)/toolchain/clang-r416183b/bin:${PATH}"
+          cp configs/a21s_ksu_defconfig a21s-kernel/.config
+          for f in a21s-kernel/arch/arm64/configs/*a21s* a21s-kernel/arch/arm64/configs/*exynos3830* a21s-kernel/arch/arm64/configs/*exynos850*; do
+            [ -f "$f" ] && grep -E "^(CONFIG_CMA|CONFIG_DMA_CMA|CONFIG_OF_RESERVED_MEM|CONFIG_DMABUF_HEAPS|CONFIG_MEMORY_ISOLATION|CONFIG_CMA_AREAS|CONFIG_EXYNOS_CONTENT_PATH_PROTECTION|CONFIG_EXYNOS_DMA_BUF)" "$f" >> a21s-kernel/.config || true
+          done
+          sed -i '/^CONFIG_ION/d;/^CONFIG_DMABUF_HEAPS_SYSTEM=/d;/^CONFIG_DMABUF_HEAPS_CMA=/d;/^CONFIG_KSU_SUSFS/d' a21s-kernel/.config
+          cat << 'EOF' >> a21s-kernel/.config
+          CONFIG_CMA=y
+          CONFIG_DMA_CMA=y
+          CONFIG_OF_RESERVED_MEM=y
+          CONFIG_DMABUF_HEAPS=y
+          CONFIG_DMABUF_HEAPS_DEFERRED_FREE=y
+          CONFIG_DMABUF_HEAPS_PAGE_POOL=y
+          # CONFIG_DMABUF_HEAPS_SYSTEM is not set
+          # CONFIG_DMABUF_HEAPS_CMA is not set
+          CONFIG_DMABUF_SAMSUNG_HEAPS=y
+          CONFIG_DMABUF_SAMSUNG_CHUNK=y
+          CONFIG_DMABUF_SAMSUNG_CMA=y
+          CONFIG_DMABUF_SAMSUNG_CARVEOUT=y
+          # CONFIG_DMABUF_HEAPS_SAMSUNG_HPA is not set
+          CONFIG_DMABUF_HEAPS_SAMSUNG_SYSTEM=y
+          # CONFIG_ION is not set
+          CONFIG_KSU=y
+          CONFIG_KSU_SUSFS=y
+          CONFIG_KSU_SUSFS_SUS_PATH=y
+          CONFIG_KSU_SUSFS_SUS_MOUNT=y
+          CONFIG_KSU_SUSFS_SUS_KSTAT=y
+          CONFIG_KSU_SUSFS_SPOOF_UNAME=y
+          CONFIG_KSU_SUSFS_ENABLE_LOG=n
+          CONFIG_KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS=y
+          CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG=y
+          CONFIG_KSU_SUSFS_OPEN_REDIRECT=y
+          CONFIG_KSU_SUSFS_SUS_MAP=y
+          EOF
+          make -C a21s-kernel ARCH=arm64 LLVM=1 LLVM_IAS=1 olddefconfig
+          echo "=== Final KSU / SUSFS config ==="
+          grep -E "CONFIG_KSU|SUSFS" a21s-kernel/.config || true
+
+      - name: Build Kernel Image (Diagnostic)
+        run: |
+          export PATH="$(pwd)/toolchain/clang-r416183b/bin:${PATH}"
+          export ARCH=arm64
+          export LLVM=1
+          export LLVM_IAS=1
+          export CROSS_COMPILE=aarch64-linux-gnu-
+          export KBUILD_BUILD_USER=build
+          export KBUILD_BUILD_HOST=android-build
+          cd a21s-kernel
+          make -j"$(nproc)" Image
