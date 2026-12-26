@@ -187,9 +187,25 @@ jobs:
           assert c4 >= 2, f"Expected >=2 matches for inode_doinit_with_dentry in {hk}, got {c4}"
           hk.write_text(ht)
           print(f"Made inode_doinit_with_dentry non-static in hooks.c ({c4} occurrences)!")
+
+          # 4. Export security_dump_masked_av & context_struct_compute_av in security/selinux/ss/services.c
+          sv = pathlib.Path("a21s-kernel/security/selinux/ss/services.c")
+          svt = sv.read_text()
+          svt, c5 = re.subn(
+              r'\bstatic\s+void\s+security_dump_masked_av\s*\(',
+              'void security_dump_masked_av(',
+              svt,
+          )
+          svt, c6 = re.subn(
+              r'\bstatic\s+void\s+context_struct_compute_av\s*\(',
+              'void context_struct_compute_av(',
+              svt,
+          )
+          assert c5 >= 1 and c6 >= 1, f"Expected matches in {sv}, got dump={c5}, compute={c6}"
+          sv.write_text(svt)
+          print(f"Exported services.c functions (security_dump_masked_av={c5}, context_struct_compute_av={c6})!")
           EOF
-          echo "=== BakaSU static_export_check.mk ==="
-          cat a21s-kernel/BakaSU/kernel/tools/static_export_check.mk || true
+
 
           
       - name: Patch hooks.c (NETLINK_SELINUX setxattr KSU label leak)
