@@ -49,18 +49,12 @@ jobs:
       - name: Apply SUSFS v2.4.0 Patch & Inline Hooks (Audit Mode)
         run: |
           cd a21s-kernel
-          patch -p1 --fuzz=3 --reject-file=- < ../susfs-src/Patches/Patch/susfs_patch_to_4.19.patch || true
+          patch -p1 --fuzz=3 < ../susfs-src/Patches/Patch/susfs_patch_to_4.19.patch || true
           echo "=== Rejects from susfs_patch_to_4.19.patch ==="
-          find . -name "*.rej" -exec head -n 120 {} + || true
+          find . -name "*.rej" -exec sh -c 'echo "--- $1 ---"; cat "$1"' _ {} \;
 
           bash ../susfs-src/Patches/susfs_inline_hook_patches.sh || true
 
-          echo "=== Audit: fs/exec.c post_execveat hook ==="
-          grep -n -C 5 "ksu_handle_post_execveat\|ksu_handle_execveat" fs/exec.c || true
-          echo "=== Audit: fs/namespace.c git diff ==="
-          git diff fs/namespace.c || true
-          echo "=== Audit: fs/namei.c git diff ==="
-          git diff fs/namei.c || true
           echo "=== Audit: BakaSU Kconfig SUSFS / hide options ==="
           grep -n -E "^config KSU" BakaSU/kernel/Kconfig || true
           echo "=== Audit: Keymaster rules in patches/0003 ==="
@@ -102,6 +96,10 @@ jobs:
           python3 - << 'EOF'
           import pathlib, re
           path = pathlib.Path("a21s-kernel/drivers/soc/samsung/exynos-itmon.c")
+          if not path.exists():
+              matches = list(pathlib.Path("a21s-kernel").rglob("*itmon*.c"))
+              print("itmon files found:", matches)
+              path = matches[0]
           text = path.read_text()
           new_text, count = re.subn(
               r'(void|int)\s+itmon_notifier_chain_register\s*\([^)]*\)\s*\{',
@@ -111,7 +109,7 @@ jobs:
           )
           assert count == 1, f"Could not patch itmon_notifier_chain_register in {path}"
           path.write_text(new_text)
-          print("Patched itmon_notifier_chain_register successfully!")
+          print(f"Patched {path} successfully!")
           EOF
 
       - name: Strip -dirty from kernel uname -r
