@@ -140,7 +140,43 @@ jobs:
                       print(f"{i:4d}: {line}")
               raise AssertionError("Keymaster rule anchor not found in BakaSU/kernel/selinux/rules.c")
           EOF
+          
+      - name: Fix proc_namespace show_options2 & export sel_handle_status_ops
+        run: |
+          python3 - << 'EOF'
+          import pathlib, re
 
+          # 1. Remove show_options2 branches in fs/proc_namespace.c (keep show_options)
+          pn = pathlib.Path("a21s-kernel/fs/proc_namespace.c")
+          t = pn.read_text()
+          t, c1 = re.subn(
+              r'if\s*\(sb->s_op->show_options2\)\s*err\s*=\s*sb->s_op->show_options2\([^;]+;\s*else\s+if\s*\(sb->s_op->show_options\)',
+              'if (sb->s_op->show_options)',
+              t,
+          )
+          t, c2 = re.subn(
+              r'if\s*\(sb->s_op->show_options2\)\s*\{[^}]*\}\s*else\s+if\s*\(sb->s_op->show_options\)',
+              'if (sb->s_op->show_options)',
+              t,
+          )
+          assert "show_options2" not in t, f"show_options2 still present in {pn} (c1={c1}, c2={c2})"
+          pn.write_text(t)
+          print(f"Fixed fs/proc_namespace.c (unbraced={c1}, braced={c2})")
+
+          # 2. Export sel_handle_status_ops for BakaSU static_export_check.mk
+          sf = pathlib.Path("a21s-kernel/security/selinux/selinuxfs.c")
+          st = sf.read_text()
+          st, c3 = re.subn(
+              r'static\s+const\s+struct\s+file_operations\s+sel_handle_status_ops\s*=',
+              'const struct file_operations sel_handle_status_ops =',
+              st,
+              count=1,
+          )
+          assert c3 == 1, f"Could not patch sel_handle_status_ops in {sf}"
+          sf.write_text(st)
+          print("Made sel_handle_status_ops non-static in selinuxfs.c!")
+          EOF
+          
       - name: Patch hooks.c (NETLINK_SELINUX setxattr KSU label leak)
         run: |
           python3 - << 'EOF'
