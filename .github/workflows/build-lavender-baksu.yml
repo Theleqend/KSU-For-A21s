@@ -1,0 +1,202 @@
+name: Build Redmi Note 7 (lavender) BakaSU Kernel
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    name: Build Lavender BakaSU + SUSFS
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Install Build Dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bc bison build-essential ccache curl flex git gnupg gperf \
+            libelf-dev libssl-dev lz4 libncurses5-dev pkg-config python3 python3-pip rsync \
+            unzip zip zlib1g-dev gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu
+
+      - name: Clone Clang Toolchain (clang-r416183b)
+        run: |
+          mkdir -p toolchain
+          git clone --depth=1 https://github.com/LineageOS/android_prebuilts_clang_kernel_linux-x86_clang-r416183b.git toolchain/clang-r416183b
+
+      - name: Clone Kernel, BakaSU & SUSFS (4.19)
+        run: |
+          git clone --depth=1 -b 17.0 https://github.com/crdroidandroid/android_kernel_xiaomi_sdm660.git kernel
+          git -C kernel log -1 --oneline
+
+          git clone https://github.com/Baka-SU/BakaSU.git kernel/BakaSU
+          git -C kernel/BakaSU checkout -q 591cb52819a0c2fb5f4e3d1cf239eba5a201a842
+          ln -sf ../BakaSU/kernel kernel/drivers/kernelsu
+
+          grep -q "kernelsu" kernel/drivers/Makefile || echo 'obj-$(CONFIG_KSU) += kernelsu/' >> kernel/drivers/Makefile
+          grep -q "drivers/kernelsu/Kconfig" kernel/drivers/Kconfig || sed -i '/^endmenu$/i source "drivers/kernelsu/Kconfig"' kernel/drivers/Kconfig
+
+          git clone https://github.com/JackA1ltman/NonGKI_Kernel_Build_2nd.git susfs-src
+          git -C susfs-src checkout -q fc762760776a3e08e8a417d683acb0cbc9ce862f
+
+      - name: Apply SUSFS Patch & Inline Hooks
+        run: |
+          cd kernel
+          patch -p1 --fuzz=3 < ../susfs-src/Patches/Patch/susfs_patch_to_4.19.patch || true
+          echo "=== Any rejects from susfs_patch_to_4.19.patch ==="
+          find . -name "*.rej" -exec sh -c 'echo "--- $1 ---"; cat "$1"' _ {} \;
+          bash ../susfs-src/Patches/susfs_inline_hook_patches.sh
+
+      - name: Fix show_options2 & BakaSU static symbol exports
+        run: |
+          python3 - << 'EOF'
+          import pathlib, re
+
+          # 1. Remove show_options2 if present in fs/proc_namespace.c
+          pn = pathlib.Path("kernel/fs/proc_namespace.c")
+          t = pn.read_text()
+          if "show_options2" in t:
+              t, c1 = re.subn(
+                  r'if\s*\(sb->s_op->show_options2\)\s*err\s*=\s*sb->s_op->show_options2\([^;]+;\s*else\s+if\s*\(sb->s_op->show_options\)',
+                  'if (sb->s_op->show_options)', t)
+              t, c2 = re.subn(
+                  r'if\s*\(sb->s_op->show_options2\)\s*\{[^}]*\}\s*else\s+if\s*\(sb->s_op->show_options\)',
+                  'if (sb->s_op->show_options)', t)
+              pn.write_text(t)
+              print(f"Fixed show_options2 (unbraced={c1}, braced={c2})")
+          else:
+              print("show_options2 not present, skipping")
+
+          # 2. Export sel_handle_status_ops & write_op in security/selinux/selinuxfs.c
+          sf = pathlib.Path("kernel/security/selinux/selinuxfs.c")
+          st = sf.read_text()
+          st, c3 = re.subn(r'static\s+const\s+struct\s+file_operations\s+sel_handle_status_ops\s*=',
+                           'const struct file_operations sel_handle_status_ops =', st, count=1)
+          st, c4 = re.subn(r'\bstatic\s+(ssize_t\s*\(\s*\*\s*(?:const\s+)?write_op\s*\[\s*\])',
+                           r'\1', st, count=1)
+          sf.write_text(st)
+          print(f"selinuxfs.c: sel_handle_status_ops={c3}, write_op={c4}")
+
+          # 3. Export inode_doinit_with_dentry in security/selinux/hooks.c
+          hk = pathlib.Path("kernel/security/selinux/hooks.c")
+          ht = hk.read_text()
+          ht, c5 = re.subn(r'\bstatic\s+int\s+inode_doinit_with_dentry\s*\(',
+                           'int inode_doinit_with_dentry(', ht)
+          hk.write_text(ht)
+          print(f"hooks.c: inode_doinit_with_dentry={c5}")
+
+          # 4. Export security_dump_masked_av & context_struct_compute_av in services.c
+          sv = pathlib.Path("kernel/security/selinux/ss/services.c")
+          svt = sv.read_text()
+          svt, c6 = re.subn(r'\bstatic\s+void\s+security_dump_masked_av\s*\(',
+                            'void security_dump_masked_av(', svt)
+          svt, c7 = re.subn(r'\bstatic\s+void\s+context_struct_compute_av\s*\(',
+                            'void context_struct_compute_av(', svt)
+          sv.write_text(svt)
+          print(f"services.c: dump_masked_av={c6}, compute_av={c7}")
+          EOF
+
+      - name: Patch hooks.c (NETLINK_SELINUX setxattr KSU label leak)
+        run: |
+          python3 - << 'EOF'
+          import pathlib, re
+          hooks_path = pathlib.Path("kernel/security/selinux/hooks.c")
+          hooks_text = hooks_path.read_text()
+          fn_start = hooks_text.find("static int selinux_inode_setxattr(")
+          if fn_start != -1:
+              fn_slice = hooks_text[fn_start:fn_start + 1500]
+              xattr_m = re.search(r'(if\s*\(\s*strcmp\s*\(\s*name\s*,\s*XATTR_NAME_SELINUX\s*\)\s*\)\s*\{[^}]*\})', fn_slice)
+              if not xattr_m:
+                  xattr_m = re.search(r'(if\s*\(\s*strcmp\s*\(\s*name\s*,\s*XATTR_NAME_SELINUX\s*\)\s*\)\s*return\s+[^;]+;)', fn_slice)
+              if xattr_m:
+                  inject = (
+                      '\n\t{\n'
+                      '\t\tif (current_uid().val >= 10000 && value && size > 0) {\n'
+                      '\t\t\tchar __ksu_ctx[128];\n'
+                      '\t\t\tsize_t __ksu_len = size < sizeof(__ksu_ctx) - 1 ? size : sizeof(__ksu_ctx) - 1;\n'
+                      '\t\t\tmemcpy(__ksu_ctx, value, __ksu_len);\n'
+                      '\t\t\t__ksu_ctx[__ksu_len] = \'\\0\';\n'
+                      '\t\t\tif (strstr(__ksu_ctx, ":ksu:") || strstr(__ksu_ctx, ":ksu_file:") ||\n'
+                      '\t\t\t    strstr(__ksu_ctx, ":magisk:") || strstr(__ksu_ctx, ":magisk_file:"))\n'
+                      '\t\t\t\treturn -EINVAL;\n'
+                      '\t\t}\n'
+                      '\t}\n'
+                  )
+                  pos = fn_start + xattr_m.end()
+                  hooks_path.write_text(hooks_text[:pos] + inject + hooks_text[pos:])
+                  print("Patched selinux_inode_setxattr!")
+          EOF
+
+      - name: Configure Kernel (lavender + BakaSU + SUSFS)
+        run: |
+          export PATH="$(pwd)/toolchain/clang-r416183b/bin:${PATH}"
+          echo "=== Available lavender/sdm660 configs ==="
+          find kernel/arch/arm64/configs -maxdepth 3 | grep -iE "lavender|sdm660" | sort
+
+          # Use vendor sdm660-perf_defconfig (or sdm660_defconfig) + lavender.config fragment
+          if [ -f kernel/arch/arm64/configs/vendor/sdm660-perf_defconfig ]; then
+            DEFCONFIG="vendor/sdm660-perf_defconfig"
+          elif [ -f kernel/arch/arm64/configs/sdm660-perf_defconfig ]; then
+            DEFCONFIG="sdm660-perf_defconfig"
+          else
+            DEFCONFIG="$(cd kernel/arch/arm64/configs && ls *lavender* *sdm660* 2>/dev/null | head -n 1)"
+          fi
+          echo "Selected defconfig: $DEFCONFIG"
+          make -C kernel ARCH=arm64 LLVM=1 LLVM_IAS=1 "$DEFCONFIG"
+
+          FRAG="$(find kernel/arch/arm64/configs -name 'lavender.config' | head -n 1)"
+          if [ -n "$FRAG" ]; then
+            echo "Merging fragment: $FRAG"
+            cat "$FRAG" >> kernel/.config
+          fi
+
+          sed -i '/^CONFIG_KSU/d' kernel/.config
+          cat << 'EOF' >> kernel/.config
+          CONFIG_KSU=y
+          CONFIG_KSU_SUSFS=y
+          CONFIG_KSU_SUSFS_SUS_PATH=y
+          CONFIG_KSU_SUSFS_SUS_MOUNT=y
+          CONFIG_KSU_SUSFS_SUS_KSTAT=y
+          CONFIG_KSU_SUSFS_SPOOF_UNAME=y
+          # CONFIG_KSU_SUSFS_ENABLE_LOG is not set
+          CONFIG_KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS=y
+          CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG=y
+          CONFIG_KSU_SUSFS_OPEN_REDIRECT=y
+          CONFIG_KSU_SUSFS_SUS_MAP=y
+          CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER=y
+          EOF
+
+          make -C kernel ARCH=arm64 LLVM=1 LLVM_IAS=1 olddefconfig
+          grep -E "CONFIG_KSU|SUSFS" kernel/.config || true
+          grep -q "^CONFIG_KSU=y" kernel/.config
+          grep -q "^CONFIG_KSU_SUSFS=y" kernel/.config
+
+      - name: Build Kernel (Image.gz-dtb)
+        run: |
+          export PATH="$(pwd)/toolchain/clang-r416183b/bin:${PATH}"
+          export ARCH=arm64
+          export LLVM=1
+          export LLVM_IAS=1
+          export CROSS_COMPILE=aarch64-linux-gnu-
+          export KBUILD_BUILD_USER=build
+          export KBUILD_BUILD_HOST=android-build
+          cd kernel
+          make -j"$(nproc)" Image.gz-dtb
+
+      - name: Package AnyKernel3 Zip
+        run: |
+          mkdir -p out
+          cp kernel/arch/arm64/boot/Image.gz-dtb out/Image.gz-dtb
+          git clone --depth=1 https://github.com/osm0sis/AnyKernel3.git AnyKernel3
+          cp out/Image.gz-dtb AnyKernel3/Image.gz-dtb
+          sed -i 's/^do\.devicecheck=.*/do.devicecheck=0/' AnyKernel3/anykernel.sh
+          sed -i 's|^BLOCK=.*|BLOCK=/dev/block/bootdevice/by-name/boot;|i' AnyKernel3/anykernel.sh
+          sed -i 's/^IS_SLOT_DEVICE=.*/IS_SLOT_DEVICE=0;/i' AnyKernel3/anykernel.sh
+          grep -E "^(do\.devicecheck|BLOCK|block|IS_SLOT_DEVICE|is_slot_device)=" AnyKernel3/anykernel.sh
+          cd AnyKernel3
+          zip -r9 ../out/lavender-bakasu-anykernel3.zip . -x ".git*" "README.md" "*placeholder"
+
+      - name: Upload Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: lavender-bakasu-release-artifacts
+          path: |
+            out/Image.gz-dtb
+            out/lavender-bakasu-anykernel3.zip
