@@ -122,6 +122,26 @@ jobs:
                             'void context_struct_compute_av(', svt)
           sv.write_text(svt)
           print(f"services.c: dump_masked_av={c6}, compute_av={c7}")
+          # 5. Fix undeclared binder_command_strings / binder_return_strings in binder_trace.h
+          bt = pathlib.Path("kernel/drivers/android/binder_trace.h")
+          btxt = bt.read_text()
+          btxt, c8 = re.subn(
+              r'_IOC_NR\(__entry->cmd\)\s*<\s*ARRAY_SIZE\(binder_(?:command|return)_strings\)\s*\?\s*binder_(?:command|return)_strings\[_IOC_NR\(__entry->cmd\)\]\s*:',
+              '',
+              btxt,
+          )
+          # If pattern didn't match multiline formatting, do a simple fallback
+          if "binder_command_strings" in btxt or "binder_return_strings" in btxt:
+              btxt = re.sub(
+                  r'_IOC_NR\([^)]+\)\s*<\s*ARRAY_SIZE\(binder_command_strings\)\s*\?\s*[^:]+:\s*"[^"]*"',
+                  '"unknown"', btxt, flags=re.S)
+              btxt = re.sub(
+                  r'_IOC_NR\([^)]+\)\s*<\s*ARRAY_SIZE\(binder_return_strings\)\s*\?\s*[^:]+:\s*"[^"]*"',
+                  '"unknown"', btxt, flags=re.S)
+          assert "binder_command_strings" not in btxt and "binder_return_strings" not in btxt, "binder_trace.h patch failed"
+          bt.write_text(btxt)
+          print(f"Fixed binder_trace.h (matches={c8})")
+
           EOF
 
       - name: Patch hooks.c (NETLINK_SELINUX setxattr KSU label leak)
