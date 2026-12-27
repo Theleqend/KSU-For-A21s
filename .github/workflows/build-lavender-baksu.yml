@@ -174,9 +174,15 @@ jobs:
             cat kernel/arch/arm64/configs/vendor/xiaomi/lavender.config >> "$CFG"
           fi
 
-          # Ensure CPU masks aren't empty if missing (SDM660: 4 LITTLE 0-3 = 15, 4 BIG 4-7 = 240)
-          grep -q "^CONFIG_LITTLE_CPU_MASK=" "$CFG" || echo "CONFIG_LITTLE_CPU_MASK=15" >> "$CFG"
-          grep -q "^CONFIG_BIG_CPU_MASK=" "$CFG" || echo "CONFIG_BIG_CPU_MASK=240" >> "$CFG"
+          # Replace empty LITTLE_CPU_MASK / BIG_CPU_MASK (SDM660: CPUs 0-3 LITTLE, 4-7 BIG)
+          sed -i '/^CONFIG_LITTLE_CPU_MASK=/d;/^CONFIG_BIG_CPU_MASK=/d' "$CFG"
+          if grep -A 3 "config LITTLE_CPU_MASK" kernel/arch/arm64/Kconfig | grep -qw "hex"; then
+            echo "CONFIG_LITTLE_CPU_MASK=0x0f" >> "$CFG"
+            echo "CONFIG_BIG_CPU_MASK=0xf0" >> "$CFG"
+          else
+            echo "CONFIG_LITTLE_CPU_MASK=15" >> "$CFG"
+            echo "CONFIG_BIG_CPU_MASK=240" >> "$CFG"
+          fi
 
           sed -i '/^CONFIG_KSU/d' "$CFG"
           cat << 'EOF' >> "$CFG"
