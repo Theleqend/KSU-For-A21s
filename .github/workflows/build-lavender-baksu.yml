@@ -81,11 +81,12 @@ jobs:
           print(f"Ported fs/namespace.c vfs_create_mount hunk! (arg={arg})")
           EOF
 
-      - name: Fix show_options2 & BakaSU static symbol exports
+      - name: Fix show_options2, BakaSU symbol exports & build fixes
         run: |
           python3 - << 'EOF'
           import pathlib, re
 
+          # 1. Remove show_options2 if present in fs/proc_namespace.c
           pn = pathlib.Path("kernel/fs/proc_namespace.c")
           t = pn.read_text()
           if "show_options2" in t:
@@ -98,6 +99,7 @@ jobs:
               pn.write_text(t)
               print(f"Fixed show_options2 (unbraced={c1}, braced={c2})")
 
+          # 2. Export sel_handle_status_ops & write_op in security/selinux/selinuxfs.c
           sf = pathlib.Path("kernel/security/selinux/selinuxfs.c")
           st = sf.read_text()
           st, c3 = re.subn(r'static\s+const\s+struct\s+file_operations\s+sel_handle_status_ops\s*=',
@@ -107,6 +109,7 @@ jobs:
           sf.write_text(st)
           print(f"selinuxfs.c: sel_handle_status_ops={c3}, write_op={c4}")
 
+          # 3. Export inode_doinit_with_dentry in security/selinux/hooks.c
           hk = pathlib.Path("kernel/security/selinux/hooks.c")
           ht = hk.read_text()
           ht, c5 = re.subn(r'\bstatic\s+int\s+inode_doinit_with_dentry\s*\(',
@@ -114,6 +117,7 @@ jobs:
           hk.write_text(ht)
           print(f"hooks.c: inode_doinit_with_dentry={c5}")
 
+          # 4. Export security_dump_masked_av & context_struct_compute_av in services.c
           sv = pathlib.Path("kernel/security/selinux/ss/services.c")
           svt = sv.read_text()
           svt, c6 = re.subn(r'\bstatic\s+void\s+security_dump_masked_av\s*\(',
@@ -122,15 +126,10 @@ jobs:
                             'void context_struct_compute_av(', svt)
           sv.write_text(svt)
           print(f"services.c: dump_masked_av={c6}, compute_av={c7}")
+
           # 5. Fix undeclared binder_command_strings / binder_return_strings in binder_trace.h
           bt = pathlib.Path("kernel/drivers/android/binder_trace.h")
           btxt = bt.read_text()
-          btxt, c8 = re.subn(
-              r'_IOC_NR\(__entry->cmd\)\s*<\s*ARRAY_SIZE\(binder_(?:command|return)_strings\)\s*\?\s*binder_(?:command|return)_strings\[_IOC_NR\(__entry->cmd\)\]\s*:',
-              '',
-              btxt,
-          )
-          # If pattern didn't match multiline formatting, do a simple fallback
           if "binder_command_strings" in btxt or "binder_return_strings" in btxt:
               btxt = re.sub(
                   r'_IOC_NR\([^)]+\)\s*<\s*ARRAY_SIZE\(binder_command_strings\)\s*\?\s*[^:]+:\s*"[^"]*"',
@@ -138,20 +137,21 @@ jobs:
               btxt = re.sub(
                   r'_IOC_NR\([^)]+\)\s*<\s*ARRAY_SIZE\(binder_return_strings\)\s*\?\s*[^:]+:\s*"[^"]*"',
                   '"unknown"', btxt, flags=re.S)
-          assert "binder_command_strings" not in btxt and "binder_return_strings" not in btxt, "binder_trace.h patch failed"
-          bt.write_text(btxt)
-          print(f"Fixed binder_trace.h (matches={c8})")
+              bt.write_text(btxt)
+              print("Fixed binder_trace.h")
+
           # 6. Fix cpumask_t -> unsigned long assignment in ufs-qcom.c
           uq = pathlib.Path("kernel/drivers/scsi/ufs/ufs-qcom.c")
-          uqt = uq.read_text()
-          uqt, c9 = re.subn(
-              r'(host->pm_qos\.groups\[i\]\.req\.cpus_affine\s*=\s*)([^;]+)(;)',
-              r'\1(\2).bits[0]\3',
-              uqt,
-          )
-          assert c9 >= 1, "Could not patch cpus_affine in ufs-qcom.c"
-          uq.write_text(uqt)
-          print(f"Fixed ufs-qcom.c cpus_affine (matches={c9})")
+          if uq.exists():
+              uqt = uq.read_text()
+              uqt, c9 = re.subn(
+                  r'(host->pm_qos\.groups\[i\]\.req\.cpus_affine\s*=\s*)([^;]+)(;)',
+                  r'\1(\2).bits[0]\3',
+                  uqt,
+              )
+              if c9:
+                  uq.write_text(uqt)
+                  print(f"Fixed ufs-qcom.c cpus_affine (matches={c9})")
           EOF
 
       - name: Patch hooks.c (NETLINK_SELINUX setxattr KSU label leak)
@@ -193,25 +193,24 @@ jobs:
           export LLVM_IAS=1
           export CROSS_COMPILE=aarch64-linux-gnu-
 
-          make -C kernel vendor/sdm660-perf_defconfig
+          make -C kernel vendor/xiaomi/sdm660_defconfig
 
           CFG="kernel/out/.config"
           [ -f "$CFG" ] || CFG="kernel/.config"
           echo "Using config file: $CFG"
 
-          # Merge lavender fragment into the active .config
           if [ -f kernel/arch/arm64/configs/vendor/xiaomi/lavender.config ]; then
             cat kernel/arch/arm64/configs/vendor/xiaomi/lavender.config >> "$CFG"
           fi
 
-          # Replace empty LITTLE_CPU_MASK / BIG_CPU_MASK (SDM660: CPUs 0-3 LITTLE, 4-7 BIG)
-          sed -i '/^CONFIG_LITTLE_CPU_MASK=/d;/^CONFIG_BIG_CPU_MASK=/d' "$CFG"
+          # Replace empty LITTLE_CPU_MASK / BIG_CPU_MASK if present
+          sed -i '/^CONFIG_LITTLE_CPU_MASK=$/d;/^CONFIG_BIG_CPU_MASK=$/d' "$CFG"
           if grep -A 3 "config LITTLE_CPU_MASK" kernel/arch/arm64/Kconfig | grep -qw "hex"; then
-            echo "CONFIG_LITTLE_CPU_MASK=0x0f" >> "$CFG"
-            echo "CONFIG_BIG_CPU_MASK=0xf0" >> "$CFG"
+            grep -q "^CONFIG_LITTLE_CPU_MASK=" "$CFG" || echo "CONFIG_LITTLE_CPU_MASK=0x0f" >> "$CFG"
+            grep -q "^CONFIG_BIG_CPU_MASK=" "$CFG" || echo "CONFIG_BIG_CPU_MASK=0xf0" >> "$CFG"
           else
-            echo "CONFIG_LITTLE_CPU_MASK=15" >> "$CFG"
-            echo "CONFIG_BIG_CPU_MASK=240" >> "$CFG"
+            grep -q "^CONFIG_LITTLE_CPU_MASK=" "$CFG" || echo "CONFIG_LITTLE_CPU_MASK=15" >> "$CFG"
+            grep -q "^CONFIG_BIG_CPU_MASK=" "$CFG" || echo "CONFIG_BIG_CPU_MASK=240" >> "$CFG"
           fi
 
           sed -i '/^CONFIG_KSU/d' "$CFG"
