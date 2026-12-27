@@ -181,7 +181,12 @@ jobs:
           export KBUILD_BUILD_USER=build
           export KBUILD_BUILD_HOST=android-build
           cd kernel
-          timeout 45m make -j"$(nproc)" Image.gz-dtb < /dev/null
+          if ! timeout 10s make syncconfig < /dev/null > /tmp/sync.log 2>&1; then
+            echo "=== syncconfig FAILED / LOOPED ==="
+            head -n 60 /tmp/sync.log
+            exit 1
+          fi
+          make -j"$(nproc)" Image.gz-dtb
 
       - name: Package AnyKernel3 Zip
         run: |
