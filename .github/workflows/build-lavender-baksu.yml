@@ -42,14 +42,50 @@ jobs:
           patch -p1 --fuzz=3 < ../susfs-src/Patches/Patch/susfs_patch_to_4.19.patch || true
           echo "=== Any rejects from susfs_patch_to_4.19.patch ==="
           find . -name "*.rej" -exec sh -c 'echo "--- $1 ---"; cat "$1"' _ {} \;
+          rm -f fs/namespace.c.rej
           bash ../susfs-src/Patches/susfs_inline_hook_patches.sh
+
+      - name: Port fs/namespace.c Hunk (vfs_create_mount)
+        run: |
+          python3 - << 'EOF'
+          import pathlib, re
+          p = pathlib.Path("kernel/fs/namespace.c")
+          text = p.read_text()
+
+          m = re.search(r'(struct\s+vfsmount\s*\*\s*vfs_create_mount\s*\([^)]*\)\s*\{)', text)
+          assert m, "Could not find vfs_create_mount in kernel/fs/namespace.c"
+          fn_start = m.start()
+          fn_slice = text[fn_start:fn_start + 1500]
+
+          alloc_m = re.search(r'(\n\t)(mnt\s*=\s*alloc_vfsmnt\s*\(([^;]+)\);\s*\n)', fn_slice)
+          assert alloc_m, "Could not find mnt = alloc_vfsmnt(...); inside vfs_create_mount"
+
+          arg = alloc_m.group(3).strip()
+          inject = (
+              '\n#ifdef CONFIG_KSU_SUSFS_SUS_MOUNT\n'
+              '\tif (static_branch_unlikely(&susfs_is_sdcard_android_data_not_decrypted)) {\n'
+              '\t\tif (susfs_is_current_ksu_domain()) {\n'
+              f'\t\t\tmnt = susfs_alloc_non_unshare_ksu_vfsmnt({arg});\n'
+              '\t\t\tgoto bypass_orig_flow;\n'
+              '\t\t}\n'
+              '\t}\n'
+              '#endif // #ifdef CONFIG_KSU_SUSFS_SUS_MOUNT\n'
+          )
+          after = (
+              '#ifdef CONFIG_KSU_SUSFS_SUS_MOUNT\n'
+              'bypass_orig_flow:\n'
+              '#endif // #ifdef CONFIG_KSU_SUSFS_SUS_MOUNT\n'
+          )
+          pos = fn_start + alloc_m.start()
+          p.write_text(text[:pos] + inject + alloc_m.group(1) + alloc_m.group(2) + after + text[fn_start + alloc_m.end():])
+          print(f"Ported fs/namespace.c vfs_create_mount hunk! (arg={arg})")
+          EOF
 
       - name: Fix show_options2 & BakaSU static symbol exports
         run: |
           python3 - << 'EOF'
           import pathlib, re
 
-          # 1. Remove show_options2 if present in fs/proc_namespace.c
           pn = pathlib.Path("kernel/fs/proc_namespace.c")
           t = pn.read_text()
           if "show_options2" in t:
@@ -61,10 +97,7 @@ jobs:
                   'if (sb->s_op->show_options)', t)
               pn.write_text(t)
               print(f"Fixed show_options2 (unbraced={c1}, braced={c2})")
-          else:
-              print("show_options2 not present, skipping")
 
-          # 2. Export sel_handle_status_ops & write_op in security/selinux/selinuxfs.c
           sf = pathlib.Path("kernel/security/selinux/selinuxfs.c")
           st = sf.read_text()
           st, c3 = re.subn(r'static\s+const\s+struct\s+file_operations\s+sel_handle_status_ops\s*=',
@@ -74,7 +107,6 @@ jobs:
           sf.write_text(st)
           print(f"selinuxfs.c: sel_handle_status_ops={c3}, write_op={c4}")
 
-          # 3. Export inode_doinit_with_dentry in security/selinux/hooks.c
           hk = pathlib.Path("kernel/security/selinux/hooks.c")
           ht = hk.read_text()
           ht, c5 = re.subn(r'\bstatic\s+int\s+inode_doinit_with_dentry\s*\(',
@@ -82,7 +114,6 @@ jobs:
           hk.write_text(ht)
           print(f"hooks.c: inode_doinit_with_dentry={c5}")
 
-          # 4. Export security_dump_masked_av & context_struct_compute_av in services.c
           sv = pathlib.Path("kernel/security/selinux/ss/services.c")
           svt = sv.read_text()
           svt, c6 = re.subn(r'\bstatic\s+void\s+security_dump_masked_av\s*\(',
@@ -131,27 +162,24 @@ jobs:
           export LLVM=1
           export LLVM_IAS=1
           export CROSS_COMPILE=aarch64-linux-gnu-
-          echo "=== Available lavender/sdm660 configs ==="
-          find kernel/arch/arm64/configs -maxdepth 3 | grep -iE "lavender|sdm660" | sort
 
-          if [ -f kernel/arch/arm64/configs/vendor/sdm660-perf_defconfig ]; then
-            DEFCONFIG="vendor/sdm660-perf_defconfig"
-          elif [ -f kernel/arch/arm64/configs/sdm660-perf_defconfig ]; then
-            DEFCONFIG="sdm660-perf_defconfig"
-          else
-            DEFCONFIG="$(cd kernel/arch/arm64/configs && ls *lavender* *sdm660* 2>/dev/null | head -n 1)"
-          fi
-          echo "Selected defconfig: $DEFCONFIG"
-          make -C kernel "$DEFCONFIG"
+          make -C kernel vendor/sdm660-perf_defconfig
 
-          FRAG="$(find kernel/arch/arm64/configs -name 'lavender.config' | head -n 1)"
-          if [ -n "$FRAG" ]; then
-            echo "Merging fragment: $FRAG"
-            cat "$FRAG" >> kernel/.config
+          CFG="kernel/out/.config"
+          [ -f "$CFG" ] || CFG="kernel/.config"
+          echo "Using config file: $CFG"
+
+          # Merge lavender fragment into the active .config
+          if [ -f kernel/arch/arm64/configs/vendor/xiaomi/lavender.config ]; then
+            cat kernel/arch/arm64/configs/vendor/xiaomi/lavender.config >> "$CFG"
           fi
 
-          sed -i '/^CONFIG_KSU/d' kernel/.config
-          cat << 'EOF' >> kernel/.config
+          # Ensure CPU masks aren't empty if missing (SDM660: 4 LITTLE 0-3 = 15, 4 BIG 4-7 = 240)
+          grep -q "^CONFIG_LITTLE_CPU_MASK=" "$CFG" || echo "CONFIG_LITTLE_CPU_MASK=15" >> "$CFG"
+          grep -q "^CONFIG_BIG_CPU_MASK=" "$CFG" || echo "CONFIG_BIG_CPU_MASK=240" >> "$CFG"
+
+          sed -i '/^CONFIG_KSU/d' "$CFG"
+          cat << 'EOF' >> "$CFG"
           CONFIG_KSU=y
           CONFIG_KSU_SUSFS=y
           CONFIG_KSU_SUSFS_SUS_PATH=y
@@ -166,10 +194,11 @@ jobs:
           CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER=y
           EOF
 
-          yes "" | make -C kernel olddefconfig
-          grep -E "CONFIG_KSU|SUSFS" kernel/.config || true
-          grep -q "^CONFIG_KSU=y" kernel/.config
-          grep -q "^CONFIG_KSU_SUSFS=y" kernel/.config
+          yes "" | make -C kernel olddefconfig || true
+          echo "=== CPU Masks & KSU/SUSFS config ==="
+          grep -E "CONFIG_(LITTLE|BIG)_CPU_MASK|CONFIG_KSU|SUSFS" "$CFG" || true
+          grep -q "^CONFIG_KSU=y" "$CFG"
+          grep -q "^CONFIG_KSU_SUSFS=y" "$CFG"
 
       - name: Build Kernel (Image.gz-dtb)
         run: |
@@ -181,7 +210,7 @@ jobs:
           export KBUILD_BUILD_USER=build
           export KBUILD_BUILD_HOST=android-build
           cd kernel
-          if ! timeout 10s make syncconfig < /dev/null > /tmp/sync.log 2>&1; then
+          if ! timeout 15s make syncconfig < /dev/null > /tmp/sync.log 2>&1; then
             echo "=== syncconfig FAILED / LOOPED ==="
             head -n 60 /tmp/sync.log
             exit 1
@@ -191,7 +220,10 @@ jobs:
       - name: Package AnyKernel3 Zip
         run: |
           mkdir -p out
-          cp kernel/arch/arm64/boot/Image.gz-dtb out/Image.gz-dtb
+          IMG="kernel/out/arch/arm64/boot/Image.gz-dtb"
+          [ -f "$IMG" ] || IMG="kernel/arch/arm64/boot/Image.gz-dtb"
+          echo "Packaging: $IMG"
+          cp "$IMG" out/Image.gz-dtb
           git clone --depth=1 https://github.com/osm0sis/AnyKernel3.git AnyKernel3
           cp out/Image.gz-dtb AnyKernel3/Image.gz-dtb
           sed -i 's/^do\.devicecheck=.*/do.devicecheck=0/' AnyKernel3/anykernel.sh
