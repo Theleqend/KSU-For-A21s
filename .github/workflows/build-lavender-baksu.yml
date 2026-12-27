@@ -127,10 +127,13 @@ jobs:
       - name: Configure Kernel (lavender + BakaSU + SUSFS)
         run: |
           export PATH="$(pwd)/toolchain/clang-r416183b/bin:${PATH}"
+          export ARCH=arm64
+          export LLVM=1
+          export LLVM_IAS=1
+          export CROSS_COMPILE=aarch64-linux-gnu-
           echo "=== Available lavender/sdm660 configs ==="
           find kernel/arch/arm64/configs -maxdepth 3 | grep -iE "lavender|sdm660" | sort
 
-          # Use vendor sdm660-perf_defconfig (or sdm660_defconfig) + lavender.config fragment
           if [ -f kernel/arch/arm64/configs/vendor/sdm660-perf_defconfig ]; then
             DEFCONFIG="vendor/sdm660-perf_defconfig"
           elif [ -f kernel/arch/arm64/configs/sdm660-perf_defconfig ]; then
@@ -139,7 +142,7 @@ jobs:
             DEFCONFIG="$(cd kernel/arch/arm64/configs && ls *lavender* *sdm660* 2>/dev/null | head -n 1)"
           fi
           echo "Selected defconfig: $DEFCONFIG"
-          make -C kernel ARCH=arm64 LLVM=1 LLVM_IAS=1 "$DEFCONFIG"
+          make -C kernel "$DEFCONFIG"
 
           FRAG="$(find kernel/arch/arm64/configs -name 'lavender.config' | head -n 1)"
           if [ -n "$FRAG" ]; then
@@ -163,7 +166,7 @@ jobs:
           CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER=y
           EOF
 
-          make -C kernel ARCH=arm64 LLVM=1 LLVM_IAS=1 olddefconfig
+          yes "" | make -C kernel olddefconfig
           grep -E "CONFIG_KSU|SUSFS" kernel/.config || true
           grep -q "^CONFIG_KSU=y" kernel/.config
           grep -q "^CONFIG_KSU_SUSFS=y" kernel/.config
@@ -178,7 +181,7 @@ jobs:
           export KBUILD_BUILD_USER=build
           export KBUILD_BUILD_HOST=android-build
           cd kernel
-          make -j"$(nproc)" Image.gz-dtb
+          timeout 45m make -j"$(nproc)" Image.gz-dtb < /dev/null
 
       - name: Package AnyKernel3 Zip
         run: |
