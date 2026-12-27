@@ -141,7 +141,17 @@ jobs:
           assert "binder_command_strings" not in btxt and "binder_return_strings" not in btxt, "binder_trace.h patch failed"
           bt.write_text(btxt)
           print(f"Fixed binder_trace.h (matches={c8})")
-
+          # 6. Fix cpumask_t -> unsigned long assignment in ufs-qcom.c
+          uq = pathlib.Path("kernel/drivers/scsi/ufs/ufs-qcom.c")
+          uqt = uq.read_text()
+          uqt, c9 = re.subn(
+              r'(host->pm_qos\.groups\[i\]\.req\.cpus_affine\s*=\s*)([^;]+)(;)',
+              r'\1(\2).bits[0]\3',
+              uqt,
+          )
+          assert c9 >= 1, "Could not patch cpus_affine in ufs-qcom.c"
+          uq.write_text(uqt)
+          print(f"Fixed ufs-qcom.c cpus_affine (matches={c9})")
           EOF
 
       - name: Patch hooks.c (NETLINK_SELINUX setxattr KSU label leak)
