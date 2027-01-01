@@ -26,8 +26,9 @@ jobs:
 
       - name: Clone Kernel, BakaSU & SUSFS v2.4.0 (4.19)
         run: |
-          git clone -b lineage-24.0 https://github.com/LineageOS/android_kernel_samsung_exynos850.git a21s-kernel
-          git -C a21s-kernel checkout -q e07908db0c4bed049c7996f06cdbba507fc0fa3f
+          git init -q a21s-kernel
+          git -C a21s-kernel fetch -q --depth=1 https://github.com/samsungexynos850/android_kernel_samsung_exynos850.git ae202b97ef72e9fe1f2c14254e18c7aadd5344e8
+          git -C a21s-kernel checkout -q FETCH_HEAD
 
           git clone https://github.com/Baka-SU/BakaSU.git a21s-kernel/BakaSU
           git -C a21s-kernel/BakaSU checkout -q 591cb52819a0c2fb5f4e3d1cf239eba5a201a842
@@ -40,12 +41,13 @@ jobs:
           git clone https://github.com/JackA1ltman/NonGKI_Kernel_Build_2nd.git susfs-src
           git -C susfs-src checkout -q fc762760776a3e08e8a417d683acb0cbc9ce862f
 
-      - name: Apply Repo Patches (0001, 0005, 0006)
+      - name: Apply Repo Patches (0001, 0005, 0006, 0007)
         run: |
           cd a21s-kernel
           git apply ../patches/0001-build-host-openssl-3-compat.patch
           git apply ../patches/0005-mali-exynos-treat-minus-one-as-unlock.patch
           git apply ../patches/0006-mali-exynos-utilisation-raw-clock.patch
+          git apply ../patches/0007-mali-exynos-faster-rampup-slower-rampdown.patch
 
       - name: Apply SUSFS v2.4.0 Patch & Inline Hooks
         run: |
@@ -279,30 +281,11 @@ jobs:
           print("Stripped -dirty from scripts/setlocalversion")
           EOF
 
-      - name: Configure Kernel (BakaSU + SUSFS v2.4.0 + Samsung DMA-heaps)
+      - name: Configure Kernel (BakaSU + SUSFS v2.4.0)
         run: |
           export PATH="$(pwd)/toolchain/clang-r416183b/bin:${PATH}"
-          cp configs/a21s_ksu_defconfig a21s-kernel/.config
-          for f in a21s-kernel/arch/arm64/configs/*a21s* a21s-kernel/arch/arm64/configs/*exynos3830* a21s-kernel/arch/arm64/configs/*exynos850*; do
-            [ -f "$f" ] && grep -E "^(CONFIG_CMA|CONFIG_DMA_CMA|CONFIG_OF_RESERVED_MEM|CONFIG_DMABUF_HEAPS|CONFIG_MEMORY_ISOLATION|CONFIG_CMA_AREAS|CONFIG_EXYNOS_CONTENT_PATH_PROTECTION|CONFIG_EXYNOS_DMA_BUF)" "$f" >> a21s-kernel/.config || true
-          done
-          sed -i '/^CONFIG_ION/d;/^CONFIG_DMABUF_HEAPS_SYSTEM=/d;/^CONFIG_DMABUF_HEAPS_CMA=/d;/^CONFIG_KSU/d' a21s-kernel/.config
+          make -C a21s-kernel ARCH=arm64 LLVM=1 LLVM_IAS=1 exynos850-a21snsxx_defconfig
           cat << 'EOF' >> a21s-kernel/.config
-          CONFIG_CMA=y
-          CONFIG_DMA_CMA=y
-          CONFIG_OF_RESERVED_MEM=y
-          CONFIG_DMABUF_HEAPS=y
-          CONFIG_DMABUF_HEAPS_DEFERRED_FREE=y
-          CONFIG_DMABUF_HEAPS_PAGE_POOL=y
-          # CONFIG_DMABUF_HEAPS_SYSTEM is not set
-          # CONFIG_DMABUF_HEAPS_CMA is not set
-          CONFIG_DMABUF_SAMSUNG_HEAPS=y
-          CONFIG_DMABUF_SAMSUNG_CHUNK=y
-          CONFIG_DMABUF_SAMSUNG_CMA=y
-          CONFIG_DMABUF_SAMSUNG_CARVEOUT=y
-          # CONFIG_DMABUF_HEAPS_SAMSUNG_HPA is not set
-          CONFIG_DMABUF_HEAPS_SAMSUNG_SYSTEM=y
-          # CONFIG_ION is not set
           CONFIG_KSU=y
           CONFIG_KSU_SUSFS=y
           CONFIG_KSU_SUSFS_SUS_PATH=y
@@ -315,6 +298,8 @@ jobs:
           CONFIG_KSU_SUSFS_OPEN_REDIRECT=y
           CONFIG_KSU_SUSFS_SUS_MAP=y
           CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER=y
+          # Log CFI violations instead of panicking (root hooks can trip CFI)
+          CONFIG_CFI_PERMISSIVE=y
           EOF
           make -C a21s-kernel ARCH=arm64 LLVM=1 LLVM_IAS=1 olddefconfig
           echo "=== Final KSU / SUSFS config ==="
