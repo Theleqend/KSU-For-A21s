@@ -325,9 +325,9 @@ jobs:
           cp a21s-kernel/arch/arm64/boot/Image out/Image
           git clone --depth=1 https://github.com/osm0sis/AnyKernel3.git AnyKernel3
           cp out/Image AnyKernel3/Image
-          sed -i 's/do.devicecheck=1/do.devicecheck=0/' AnyKernel3/anykernel.sh
-          sed -i 's/block=\/dev\/block\/platform\/omap\/omap_hsmmc.0\/by-name\/boot;/block=auto;/' AnyKernel3/anykernel.sh
-          sed -i 's/is_slot_device=0;/is_slot_device=auto;/' AnyKernel3/anykernel.sh
+          cp tools/anykernel3/anykernel.sh AnyKernel3/anykernel.sh
+          sed -i 's/^kernel.string=.*/kernel.string=BakaSU for Samsung Galaxy A21s (Exynos 850)/' AnyKernel3/anykernel.sh
+          grep -q '^BLOCK=/dev/block/by-name/boot;' AnyKernel3/anykernel.sh
           cd AnyKernel3
           zip -r9 ../out/a21s-bakasu-anykernel3.zip . -x ".git*" "README.md" "*placeholder"
 
