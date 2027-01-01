@@ -34,7 +34,9 @@ jobs:
 
       - name: Clone Kernel Source & KernelSU-Next
         run: |
-          git clone -b lineage-24.0 --depth=1 https://github.com/LineageOS/android_kernel_samsung_exynos850.git a21s-kernel
+          git init -q a21s-kernel
+          git -C a21s-kernel fetch -q --depth=1 https://github.com/samsungexynos850/android_kernel_samsung_exynos850.git ae202b97ef72e9fe1f2c14254e18c7aadd5344e8
+          git -C a21s-kernel checkout -q FETCH_HEAD
           cd a21s-kernel
           git clone -b legacy https://github.com/KernelSU-Next/KernelSU-Next.git KernelSU-Next
           # Pinned: newer legacy commits no longer accept patch 0003
@@ -49,6 +51,7 @@ jobs:
           git apply ../patches/0004-susfs-v1.5.5-kernel-4.19.patch
           git apply ../patches/0005-mali-exynos-treat-minus-one-as-unlock.patch
           git apply ../patches/0006-mali-exynos-utilisation-raw-clock.patch
+          git apply ../patches/0007-mali-exynos-faster-rampup-slower-rampdown.patch
           cd KernelSU-Next
           git apply ../../patches/0003-kernelsu-next-samsung-fixes.patch
 
@@ -177,31 +180,11 @@ jobs:
           echo "=== Top-level DMA-heap Makefile ==="
           cat a21s-kernel/drivers/dma-buf/heaps/Makefile || true
 
-          cp configs/a21s_ksu_defconfig a21s-kernel/.config
-          # Pull all CMA, reserved-mem, DMA-heap, and content-path/secure-mem configs from LineageOS defconfigs
-          # (Exclude CONFIG_ION* so mediaswcodec uses /dev/dma_heap/system like stock LineageOS 24)
-          for f in a21s-kernel/arch/arm64/configs/*a21s* a21s-kernel/arch/arm64/configs/*exynos3830* a21s-kernel/arch/arm64/configs/*exynos850*; do
-            [ -f "$f" ] && grep -E "^(CONFIG_CMA|CONFIG_DMA_CMA|CONFIG_OF_RESERVED_MEM|CONFIG_DMABUF_HEAPS|CONFIG_MEMORY_ISOLATION|CONFIG_CMA_AREAS|CONFIG_EXYNOS_CONTENT_PATH_PROTECTION|CONFIG_EXYNOS_DMA_BUF)" "$f" >> a21s-kernel/.config || true
-          done
-          # Strip any legacy ION options and colliding generic DMA-heaps
-          sed -i '/^CONFIG_ION/d;/^CONFIG_DMABUF_HEAPS_SYSTEM=/d;/^CONFIG_DMABUF_HEAPS_CMA=/d' a21s-kernel/.config
+          make -C a21s-kernel ARCH=arm64 LLVM=1 LLVM_IAS=1 exynos850-a21snsxx_defconfig
           cat << 'EOF' >> a21s-kernel/.config
-          CONFIG_CMA=y
-          CONFIG_DMA_CMA=y
-          CONFIG_OF_RESERVED_MEM=y
-          CONFIG_DMABUF_HEAPS=y
-          CONFIG_DMABUF_HEAPS_DEFERRED_FREE=y
-          CONFIG_DMABUF_HEAPS_PAGE_POOL=y
-          # CONFIG_DMABUF_HEAPS_SYSTEM is not set
-          # CONFIG_DMABUF_HEAPS_CMA is not set
-          CONFIG_DMABUF_SAMSUNG_HEAPS=y
-          CONFIG_DMABUF_SAMSUNG_CHUNK=y
-          CONFIG_DMABUF_SAMSUNG_CMA=y
-          CONFIG_DMABUF_SAMSUNG_CARVEOUT=y
-          # CONFIG_DMABUF_HEAPS_SAMSUNG_HPA is not set
-          CONFIG_DMABUF_HEAPS_SAMSUNG_SYSTEM=y
-          # CONFIG_ION is not set
           # CONFIG_KSU_SUSFS_ENABLE_LOG is not set
+          # Log CFI violations instead of panicking (root hooks can trip CFI)
+          CONFIG_CFI_PERMISSIVE=y
           EOF
           make -C a21s-kernel ARCH=arm64 LLVM=1 LLVM_IAS=1 olddefconfig
           echo "=== Final memory / heap config ==="
