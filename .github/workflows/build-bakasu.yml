@@ -41,13 +41,10 @@ jobs:
           git clone https://github.com/JackA1ltman/NonGKI_Kernel_Build_2nd.git susfs-src
           git -C susfs-src checkout -q fc762760776a3e08e8a417d683acb0cbc9ce862f
 
-      - name: Apply Repo Patches (0001, 0005, 0006, 0007)
+      - name: Apply Repo Patches (0001)
         run: |
           cd a21s-kernel
           git apply ../patches/0001-build-host-openssl-3-compat.patch
-          git apply ../patches/0005-mali-exynos-treat-minus-one-as-unlock.patch
-          git apply ../patches/0006-mali-exynos-utilisation-raw-clock.patch
-          git apply ../patches/0007-mali-exynos-faster-rampup-slower-rampdown.patch
 
       - name: Apply SUSFS v2.4.0 Patch & Inline Hooks
         run: |
